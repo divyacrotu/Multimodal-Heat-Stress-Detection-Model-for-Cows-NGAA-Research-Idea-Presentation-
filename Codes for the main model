@@ -1,0 +1,690 @@
+# 1) make a project folder and go into it
+mkdir mmcows
+Set-Location mmcows
+
+# 2) (optional) login to HF if you haven't
+# huggingface-cli login
+
+# 3) download what you need (each on its own line)
+hf download neis-lab/mmcows --repo-type dataset --include "sensor_data.zip" --local-dir .
+hf download neis-lab/mmcows --repo-type dataset --include "visual_data.zip" --local-dir .
+# OR a tiny subset instead of visual_data:
+# hf download neis-lab/mmcows --repo-type dataset --include "1s_interval_images_3hr/0725_cam_1_1200-1500.zip" --local-dir .
+
+# 4) unzip (PowerShell uses Expand-Archive)
+if (Test-Path .\sensor_data.zip) {
+  Expand-Archive -Path .\sensor_data.zip -DestinationPath .\sensor_data -Force
+}
+if (Test-Path .\visual_data.zip) {
+  Expand-Archive -Path .\visual_data.zip -DestinationPath .\visual_data -Force
+}
+if (Test-Path ".\1s_interval_images_3hr\0725_cam_1_1200-1500.zip") {
+  Expand-Archive -Path ".\1s_interval_images_3hr\0725_cam_1_1200-1500.zip" `
+                  -DestinationPath ".\1s_interval_images_3hr\0725_cam_1_1200-1500" -Force
+}
+
+# 5) quick check that the folders exist
+Get-ChildItem -Directory .
+Get-ChildItem -Recurse -Filter thi*.csv .\sensor_data\ | Select-Object -First 3
+# -*- coding: utf-8 -*-
+"""
+ViT heat-stress classifier on MmCows (PowerShell/Conda friendly)
+
+- Expects you already downloaded & unzipped:
+  sensor_data/  (contains main_data/thi/...)
+  visual_data/  (contains images/...)  OR 1s_interval_images_3hr/0725_cam_1_1200-1500/
+
+Usage (PowerShell):
+  conda activate mmcows-vit
+  python train_heatstress_vit.py
+"""
+
+import os, re, random, pathlib
+from typing import List, Tuple, Optional, Dict
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import pytz
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from PIL import Image, ExifTags
+from tqdm import tqdm
+from transformers import ViTForImageClassification, AutoImageProcessor, get_cosine_schedule_with_warmup
+from sklearn.metrics import roc_auc_score, average_precision_score, f1_score
+
+CONFIG = {
+    # ---- paths (adjust if your layout differs) ----
+    "SENSOR_ROOT": "sensor_data",                  # contains main_data/thi/... inside
+    "VISUAL_ROOT": "visual_data/images",           # preferred: full-day images (15s)
+    "ALT_VISUAL_ROOT": "1s_interval_images_3hr/0725_cam_1_1200-1500",  # fallback (1 Hz 3h)
+
+    # ---- labeling ----
+    "THI_THRESHOLD": 72.0,
+    "SMOOTH_MIN_CONSEC": 0,  # set 60 for episode smoothing (60s)
+
+    # ---- model/train ----
+    "MODEL_NAME": "google/vit-base-patch16-224",
+    "IMG_SIZE": 224,
+    "EPOCHS": 10,            # try 2-3 for a quick dry run
+    "BATCH_SIZE": 32,        # reduce if VRAM is low (16/8)
+    "LR": 5e-5,
+    "WEIGHT_DECAY": 0.01,
+    "WARMUP_RATIO": 0.1,
+    "NUM_WORKERS": 0,        # Windows/PowerShell: keep 0
+    "FREEZE_BACKBONE_EPOCHS": 0,
+    "SEED": 42,
+
+    # ---- split/save ----
+    "TRAIN_RATIO": 0.8,
+    "SAVE_DIR": "runs/heatstress_vit",
+    "PROJECT_NAME": "mmcows_vit_heatstress",
+}
+
+# ----------------- utils -----------------
+def set_seed(seed=42):
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
+
+def ensure_dir(p): pathlib.Path(p).mkdir(parents=True, exist_ok=True)
+
+def find_thi_csv(sensor_root: str) -> pathlib.Path:
+    cands = list(pathlib.Path(sensor_root).rglob("*thi*.csv"))
+    if not cands:
+        raise FileNotFoundError(f"No THI csv under {sensor_root}.")
+    cands.sort(key=lambda p: p.stat().st_size, reverse=True)
+    return cands[0]
+
+def load_thi(thi_csv: pathlib.Path) -> pd.DataFrame:
+    df = pd.read_csv(thi_csv)
+    lower = {c.lower(): c for c in df.columns}
+    ts_col = lower.get("ts") or lower.get("timestamp") or lower.get("time") or list(df.columns)[0]
+    thi_col = lower.get("thi") or [c for c in df.columns if "thi" in c.lower()][0]
+    df = df[[ts_col, thi_col]].rename(columns={ts_col: "ts", thi_col: "thi"})
+    df["ts"] = df["ts"].astype(np.int64)
+    df["dt_utc"] = pd.to_datetime(df["ts"], unit="s", utc=True)
+    df["dt_local"] = df["dt_utc"].dt.tz_convert("America/Chicago")
+    return df.sort_values("dt_local")
+
+def build_label_series(thi_df: pd.DataFrame, threshold: float, smooth_min_consec: int = 0) -> pd.Series:
+    s = thi_df.set_index("dt_local")["thi"].sort_index().resample("1s").ffill()
+    y = (s >= threshold).astype(int)
+    if smooth_min_consec > 0:
+        arr = y.values
+        def smooth(a, n):
+            out = a.copy()
+            run = 0
+            for i,v in enumerate(out):
+                run = run+1 if v==1 else 0
+                if v==1 and run < n: out[i] = out[i-1] if i>0 else 0
+            run = 0
+            for i in range(len(out)-1,-1,-1):
+                v = out[i]
+                run = run+1 if v==0 else 0
+                if v==0 and run < n: out[i] = out[i+1] if i<len(out)-1 else 1
+            return out
+        y = pd.Series(smooth(arr, smooth_min_consec), index=y.index)
+    y.name = "label"
+    return y
+
+def parse_timestamp_from_name(name: str) -> Optional[int]:
+    m = re.search(r"(\d{13}|\d{10})", name)
+    if m:
+        v = m.group(1);  return int(int(v)//1000) if len(v)==13 else int(v)
+    m = re.search(r"(20\d{2})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})", name)
+    if m:
+        y,mo,da,hh,mm,ss = map(int, m.groups())
+        tz = pytz.timezone("America/Chicago")
+        return int(tz.localize(datetime(y,mo,da,hh,mm,ss)).timestamp())
+    m = re.search(r"(?<!\d)(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})(?!\d)", name)  # MMDD_HHMMSS
+    if m: return ("MMDD",) + tuple(map(int, m.groups()))
+    m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)", name)  # HHMMSS
+    if m: return ("HHMMSS",) + tuple(map(int, m.groups()))
+    return None
+
+def exif_datetime_to_epoch(img_path: pathlib.Path) -> Optional[int]:
+    try:
+        img = Image.open(img_path); exif = img._getexif() or {}
+        tag = {ExifTags.TAGS.get(k,k): v for k,v in exif.items()}
+        for k in ("DateTimeOriginal","DateTime","DateTimeDigitized"):
+            if k in tag:
+                tz = pytz.timezone("America/Chicago")
+                dt = datetime.strptime(tag[k], "%Y:%m:%d %H:%M:%S")
+                return int(tz.localize(dt).timestamp())
+    except Exception: pass
+    return None
+
+def list_images(root: str) -> List[pathlib.Path]:
+    exts = ("*.jpg","*.jpeg","*.png","*.bmp")
+    p = pathlib.Path(root); paths=[]
+    for e in exts: paths.extend(p.rglob(e))
+    return sorted(paths)
+
+def align_images_to_labels(img_paths: List[pathlib.Path], label_series: pd.Series) -> List[Tuple[str,int]]:
+    tz = pytz.timezone("America/Chicago")
+    start, end = label_series.index.min(), label_series.index.max()
+    years = {start.year, end.year}
+    epochs = []
+    mmdd_year_cache: Dict[Tuple[int,int], int] = {}
+
+    for p in img_paths:
+        token = parse_timestamp_from_name(p.name)
+        ep = None
+        if isinstance(token, int):
+            ep = token
+        elif token and token[0]=="MMDD":
+            _, mo, da, hh, mm, ss = token
+            if (mo,da) not in mmdd_year_cache:
+                chosen = None
+                for yr in sorted(years):
+                    dt = tz.localize(datetime(yr, mo, da, hh, mm, ss))
+                    if start <= dt <= end: chosen = yr; break
+                mmdd_year_cache[(mo,da)] = chosen or sorted(years)[0]
+            yr = mmdd_year_cache[(mo,da)]
+            ep = int(tz.localize(datetime(yr, mo, da, hh, mm, ss)).timestamp())
+        elif token and token[0]=="HHMMSS":
+            _, hh, mm, ss = token
+            m = re.search(r"(?<!\d)(\d{4})(?!\d)", str(p.parent))
+            if m:
+                mo, da = int(m.group(1)[:2]), int(m.group(1)[2:])
+                chosen = None
+                for yr in sorted(years):
+                    dt = tz.localize(datetime(yr, mo, da, hh, mm, ss))
+                    if start <= dt <= end: chosen = yr; break
+                if chosen is not None:
+                    ep = int(tz.localize(datetime(chosen, mo, da, hh, mm, ss)).timestamp())
+            if ep is None:
+                ep = exif_datetime_to_epoch(p)
+        epochs.append(ep)
+
+    ok = sum(e is not None for e in epochs)
+    if ok / max(1,len(epochs)) >= 0.6:
+        idx = label_series.index
+        out=[]
+        for p, ep in zip(img_paths, epochs):
+            if ep is None: continue
+            dt = pd.to_datetime(ep, unit="s", utc=True).tz_convert("America/Chicago")
+            loc = idx.get_indexer([dt], method="nearest", tolerance=pd.Timedelta(seconds=45))
+            if loc[0] == -1: continue
+            out.append((str(p), int(label_series.iloc[loc[0]])))
+        return out
+
+    # fallback: cadence-based per folder (15s default; 1s when folder name like "1200-1500")
+    groups: Dict[pathlib.Path, List[pathlib.Path]] = {}
+    for p in img_paths:
+        parents = [q for q in p.parents if "cam_" in q.name]
+        key = parents[0] if parents else p.parent
+        groups.setdefault(key, []).append(p)
+
+    out=[]
+    for key, lst in groups.items():
+        lst = sorted(lst)
+        cadence = 1 if re.search(r"\d{4}-\d{4}", key.name) else 15
+        dt = start
+        for i, ip in enumerate(lst):
+            cur = dt + pd.Timedelta(seconds=i*cadence)
+            if cur > end: break
+            out.append((str(ip), int(label_series.loc[cur])))
+    return out
+
+class ImageLabelDataset(Dataset):
+    def __init__(self, items, processor, img_size):
+        self.items = items; self.processor = processor; self.img_size = img_size
+    def __len__(self): return len(self.items)
+    def __getitem__(self, i):
+        path, y = self.items[i]
+        im = Image.open(path).convert("RGB")
+        enc = self.processor(images=im, return_tensors="pt", size={"shortest_edge": self.img_size})
+        return enc["pixel_values"].squeeze(0), torch.tensor(y, dtype=torch.long)
+
+def evaluate(model, loader, device):
+    model.eval(); ys, ps = [], []
+    with torch.no_grad():
+        for xb, yb in loader:
+            xb = xb.to(device); logits = model(xb).logits
+            prob = torch.softmax(logits, dim=1)[:,1].cpu().numpy()
+            ys.append(yb.numpy()); ps.append(prob)
+    y = np.concatenate(ys); p = np.concatenate(ps)
+    pr  = average_precision_score(y, p) if len(np.unique(y))>1 else float("nan")
+    roc = roc_auc_score(y, p)           if len(np.unique(y))>1 else float("nan")
+    f1  = f1_score(y, (p>=0.5).astype(int))
+    return pr, roc, f1
+
+def main():
+    cfg = CONFIG
+    set_seed(cfg["SEED"])
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    ensure_dir(cfg["SAVE_DIR"])
+
+    # ---- sanity: paths ----
+    if pathlib.Path(cfg["VISUAL_ROOT"]).exists():
+        img_root = cfg["VISUAL_ROOT"]
+    elif pathlib.Path(cfg["ALT_VISUAL_ROOT"]).exists():
+        img_root = cfg["ALT_VISUAL_ROOT"]
+    else:
+        raise FileNotFoundError(
+            "No image root found.\nChecked:\n"
+            f" - {cfg['VISUAL_ROOT']}\n - {cfg['ALT_VISUAL_ROOT']}\n"
+            "Adjust CONFIG paths."
+        )
+
+    thi_csv = find_thi_csv(cfg["SENSOR_ROOT"])
+    print(f"[INFO] THI file: {thi_csv}")
+    thi_df = load_thi(thi_csv)
+    labels = build_label_series(thi_df, cfg["THI_THRESHOLD"], cfg["SMOOTH_MIN_CONSEC"])
+
+    img_paths = list_images(img_root)
+    if not img_paths:
+        raise RuntimeError(f"No images under {img_root}")
+    print(f"[INFO] Found {len(img_paths)} images. Aligning…")
+
+    pairs = align_images_to_labels(img_paths, labels)
+    if len(pairs) < 100:
+        raise RuntimeError(f"Matched only {len(pairs)} images→labels. Check filenames or switch root.")
+    print(f"[INFO] Matched {len(pairs)}")
+
+    # ---- split (time-ordered by path) ----
+    pairs = sorted(pairs, key=lambda x: x[0])
+    n = len(pairs); n_train = int(n*cfg["TRAIN_RATIO"]); n_val = (n - n_train)//2
+    train_items = pairs[:n_train]; val_items = pairs[n_train:n_train+n_val]; test_items = pairs[n_train+n_val:]
+
+    y_train = np.array([b for _,b in train_items])
+    pos, neg = int((y_train==1).sum()), int((y_train==0).sum())
+    w_pos = (neg/max(1,pos)) if pos>0 else 1.0
+    print(f"[INFO] Train={len(train_items)} (pos={pos}, neg={neg}, pos_weight={w_pos:.2f})  "
+          f"Val={len(val_items)}  Test={len(test_items)}")
+
+    processor = AutoImageProcessor.from_pretrained(cfg["MODEL_NAME"])
+    train_ds = ImageLabelDataset(train_items, processor, cfg["IMG_SIZE"])
+    val_ds   = ImageLabelDataset(val_items,   processor, cfg["IMG_SIZE"])
+    test_ds  = ImageLabelDataset(test_items,  processor, cfg["IMG_SIZE"])
+
+    train_loader = DataLoader(train_ds, batch_size=cfg["BATCH_SIZE"], shuffle=True,
+                              num_workers=cfg["NUM_WORKERS"], pin_memory=(device=="cuda"))
+    val_loader   = DataLoader(val_ds,   batch_size=cfg["BATCH_SIZE"], shuffle=False,
+                              num_workers=cfg["NUM_WORKERS"], pin_memory=(device=="cuda"))
+    test_loader  = DataLoader(test_ds,  batch_size=cfg["BATCH_SIZE"], shuffle=False,
+                              num_workers=cfg["NUM_WORKERS"], pin_memory=(device=="cuda"))
+
+    model = ViTForImageClassification.from_pretrained(cfg["MODEL_NAME"], num_labels=2).to(device)
+
+    # optional warmup with frozen backbone
+    if cfg["FREEZE_BACKBONE_EPOCHS"] > 0:
+        for n,p in model.named_parameters():
+            if not n.startswith("classifier"): p.requires_grad_(False)
+
+    optim = torch.optim.AdamW(model.parameters(), lr=cfg["LR"], weight_decay=cfg["WEIGHT_DECAY"])
+    steps_total = max(1, len(train_loader)) * cfg["EPOCHS"]
+    warmup = int(steps_total * cfg["WARMUP_RATIO"])
+    sched = get_cosine_schedule_with_warmup(optim, warmup, steps_total)
+    criterion = nn.CrossEntropyLoss(weight=torch.tensor([1.0, w_pos], dtype=torch.float32, device=device))
+    scaler = torch.cuda.amp.GradScaler(enabled=(device=="cuda"))
+
+    best_pr = -1.0
+    save_path = os.path.join(cfg["SAVE_DIR"], f"{cfg['PROJECT_NAME']}_best.pt")
+    ensure_dir(cfg["SAVE_DIR"])
+
+    for ep in range(cfg["EPOCHS"]):
+        model.train()
+        if cfg["FREEZE_BACKBONE_EPOCHS"]>0 and ep==cfg["FREEZE_BACKBONE_EPOCHS"]:
+            for p in model.parameters(): p.requires_grad_(True)
+
+        print(f"\n[TRAIN] Epoch {ep+1}/{cfg['EPOCHS']}")
+        run_loss = 0.0
+        for xb, yb in tqdm(train_loader, ncols=80):
+            xb, yb = xb.to(device), yb.to(device)
+            optim.zero_grad(set_to_none=True)
+            with torch.cuda.amp.autocast(enabled=(device=="cuda")):
+                out = model(xb); loss = criterion(out.logits, yb)
+            scaler.scale(loss).backward(); scaler.step(optim); scaler.update(); sched.step()
+            run_loss += float(loss)
+
+        pr, roc, f1 = evaluate(model, val_loader, device)
+        print(f"[VAL] PR-AUC={pr:.4f}  ROC-AUC={roc:.4f}  F1={f1:.4f}")
+        if pr > best_pr:
+            best_pr = pr
+            torch.save({"model": model.state_dict(), "config": cfg}, save_path)
+            print(f"[SAVE] New best (PR-AUC {best_pr:.4f}) -> {save_path}")
+
+    ckpt = torch.load(save_path, map_location=device)
+    model.load_state_dict(ckpt["model"])
+    pr, roc, f1 = evaluate(model, test_loader, device)
+    print(f"\n[TEST] PR-AUC={pr:.4f}  ROC-AUC={roc:.4f}  F1={f1:.4f}")
+    print("[DONE]")
+
+if __name__ == "__main__":
+    main()
+conda activate mmcows-vit
+python D:\mmcows\train_heatstress_vit.py
+# -*- coding: utf-8 -*-
+"""
+ViT heat-stress classifier on MmCows (Windows/PowerShell/Conda friendly)
+
+- Expects you already downloaded & unzipped into D:\mmcows:
+  D:\mmcows\sensor_data\        (contains main_data/thi/...)
+  D:\mmcows\visual_data\images\ OR D:\mmcows\1s_interval_images_3hr\0725_cam_1_1200-1500\
+
+Usage (PowerShell):
+  conda activate mmcows-vit
+  python D:\mmcows\train_heatstress_vit.py
+"""
+
+import os, re, random, pathlib
+from typing import List, Tuple, Optional, Dict
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import pytz
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from PIL import Image, ExifTags
+from tqdm import tqdm
+from transformers import ViTForImageClassification, AutoImageProcessor, get_cosine_schedule_with_warmup
+from sklearn.metrics import roc_auc_score, average_precision_score, f1_score
+
+# =======================
+# CONFIG (paths updated)
+# =======================
+CONFIG = {
+    # ---- paths (adjusted for D:\mmcows) ----
+    "SENSOR_ROOT": r"D:\mmcows\sensor_data",
+    "VISUAL_ROOT": r"D:\mmcows\visual_data\images",
+    "ALT_VISUAL_ROOT": r"D:\mmcows\1s_interval_images_3hr\0725_cam_1_1200-1500",
+
+    # ---- labeling ----
+    "THI_THRESHOLD": 72.0,
+    "SMOOTH_MIN_CONSEC": 0,  # set 60 for episode smoothing (60s)
+
+    # ---- model/train ----
+    "MODEL_NAME": "google/vit-base-patch16-224",
+    "IMG_SIZE": 224,
+    "EPOCHS": 10,            # try 2-3 for a quick dry run
+    "BATCH_SIZE": 32,        # reduce if VRAM is low (16/8)
+    "LR": 5e-5,
+    "WEIGHT_DECAY": 0.01,
+    "WARMUP_RATIO": 0.1,
+    "NUM_WORKERS": 0,        # Windows/PowerShell: keep 0
+    "FREEZE_BACKBONE_EPOCHS": 0,
+    "SEED": 42,
+
+    # ---- split/save ----
+    "TRAIN_RATIO": 0.8,
+    "SAVE_DIR": r"D:\mmcows\runs\heatstress_vit",
+    "PROJECT_NAME": "mmcows_vit_heatstress",
+}
+
+# ----------------- utils -----------------
+def set_seed(seed=42):
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
+
+def ensure_dir(p): pathlib.Path(p).mkdir(parents=True, exist_ok=True)
+
+def find_thi_csv(sensor_root: str) -> pathlib.Path:
+    cands = list(pathlib.Path(sensor_root).rglob("*thi*.csv"))
+    if not cands:
+        raise FileNotFoundError(f"No THI csv under {sensor_root}.")
+    cands.sort(key=lambda p: p.stat().st_size, reverse=True)
+    return cands[0]
+
+def load_thi(thi_csv: pathlib.Path) -> pd.DataFrame:
+    df = pd.read_csv(thi_csv)
+    lower = {c.lower(): c for c in df.columns}
+    ts_col = lower.get("ts") or lower.get("timestamp") or lower.get("time") or list(df.columns)[0]
+    thi_col = lower.get("thi") or [c for c in df.columns if "thi" in c.lower()][0]
+    df = df[[ts_col, thi_col]].rename(columns={ts_col: "ts", thi_col: "thi"})
+    df["ts"] = df["ts"].astype(np.int64)
+    df["dt_utc"] = pd.to_datetime(df["ts"], unit="s", utc=True)
+    df["dt_local"] = df["dt_utc"].dt.tz_convert("America/Chicago")
+    return df.sort_values("dt_local")
+
+def build_label_series(thi_df: pd.DataFrame, threshold: float, smooth_min_consec: int = 0) -> pd.Series:
+    s = thi_df.set_index("dt_local")["thi"].sort_index().resample("1s").ffill()
+    y = (s >= threshold).astype(int)
+    if smooth_min_consec > 0:
+        arr = y.values
+        def smooth(a, n):
+            out = a.copy()
+            run = 0
+            for i,v in enumerate(out):
+                run = run+1 if v==1 else 0
+                if v==1 and run < n: out[i] = out[i-1] if i>0 else 0
+            run = 0
+            for i in range(len(out)-1,-1,-1):
+                v = out[i]
+                run = run+1 if v==0 else 0
+                if v==0 and run < n: out[i] = out[i+1] if i<len(out)-1 else 1
+            return out
+        y = pd.Series(smooth(arr, smooth_min_consec), index=y.index)
+    y.name = "label"
+    return y
+
+def parse_timestamp_from_name(name: str) -> Optional[int]:
+    m = re.search(r"(\d{13}|\d{10})", name)
+    if m:
+        v = m.group(1);  return int(int(v)//1000) if len(v)==13 else int(v)
+    m = re.search(r"(20\d{2})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})", name)
+    if m:
+        y,mo,da,hh,mm,ss = map(int, m.groups())
+        tz = pytz.timezone("America/Chicago")
+        return int(tz.localize(datetime(y,mo,da,hh,mm,ss)).timestamp())
+    m = re.search(r"(?<!\d)(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})(?!\d)", name)  # MMDD_HHMMSS
+    if m: return ("MMDD",) + tuple(map(int, m.groups()))
+    m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})(?!\d)", name)  # HHMMSS
+    if m: return ("HHMMSS",) + tuple(map(int, m.groups()))
+    return None
+
+def exif_datetime_to_epoch(img_path: pathlib.Path) -> Optional[int]:
+    try:
+        img = Image.open(img_path); exif = img._getexif() or {}
+        tag = {ExifTags.TAGS.get(k,k): v for k,v in exif.items()}
+        for k in ("DateTimeOriginal","DateTime","DateTimeDigitized"):
+            if k in tag:
+                tz = pytz.timezone("America/Chicago")
+                dt = datetime.strptime(tag[k], "%Y:%m:%d %H:%M:%S")
+                return int(tz.localize(dt).timestamp())
+    except Exception: pass
+    return None
+
+def list_images(root: str) -> List[pathlib.Path]:
+    exts = ("*.jpg","*.jpeg","*.png","*.bmp")
+    p = pathlib.Path(root); paths=[]
+    for e in exts: paths.extend(p.rglob(e))
+    return sorted(paths)
+
+def align_images_to_labels(img_paths: List[pathlib.Path], label_series: pd.Series) -> List[Tuple[str,int]]:
+    tz = pytz.timezone("America/Chicago")
+    start, end = label_series.index.min(), label_series.index.max()
+    years = {start.year, end.year}
+    epochs = []
+    mmdd_year_cache: Dict[Tuple[int,int], int] = {}
+
+    for p in img_paths:
+        token = parse_timestamp_from_name(p.name)
+        ep = None
+        if isinstance(token, int):
+            ep = token
+        elif token and token[0]=="MMDD":
+            _, mo, da, hh, mm, ss = token
+            if (mo,da) not in mmdd_year_cache:
+                chosen = None
+                for yr in sorted(years):
+                    dt = tz.localize(datetime(yr, mo, da, hh, mm, ss))
+                    if start <= dt <= end: chosen = yr; break
+                mmdd_year_cache[(mo,da)] = chosen or sorted(years)[0]
+            yr = mmdd_year_cache[(mo,da)]
+            ep = int(tz.localize(datetime(yr, mo, da, hh, mm, ss)).timestamp())
+        elif token and token[0]=="HHMMSS":
+            _, hh, mm, ss = token
+            m = re.search(r"(?<!\d)(\d{4})(?!\d)", str(p.parent))
+            if m:
+                mo, da = int(m.group(1)[:2]), int(m.group(1)[2:])
+                chosen = None
+                for yr in sorted(years):
+                    dt = tz.localize(datetime(yr, mo, da, hh, mm, ss))
+                    if start <= dt <= end: chosen = yr; break
+                if chosen is not None:
+                    ep = int(tz.localize(datetime(chosen, mo, da, hh, mm, ss)).timestamp())
+            if ep is None:
+                ep = exif_datetime_to_epoch(p)
+        epochs.append(ep)
+
+    ok = sum(e is not None for e in epochs)
+    if ok / max(1,len(epochs)) >= 0.6:
+        idx = label_series.index
+        out=[]
+        for p, ep in zip(img_paths, epochs):
+            if ep is None: continue
+            dt = pd.to_datetime(ep, unit="s", utc=True).tz_convert("America/Chicago")
+            loc = idx.get_indexer([dt], method="nearest", tolerance=pd.Timedelta(seconds=45))
+            if loc[0] == -1: continue
+            out.append((str(p), int(label_series.iloc[loc[0]])))
+        return out
+
+    # fallback: cadence-based per folder (15s default; 1s when folder name like "1200-1500")
+    groups: Dict[pathlib.Path, List[pathlib.Path]] = {}
+    for p in img_paths:
+        parents = [q for q in p.parents if "cam_" in q.name]
+        key = parents[0] if parents else p.parent
+        groups.setdefault(key, []).append(p)
+
+    out=[]
+    for key, lst in groups.items():
+        lst = sorted(lst)
+        cadence = 1 if re.search(r"\d{4}-\d{4}", key.name) else 15
+        dt = start
+        for i, ip in enumerate(lst):
+            cur = dt + pd.Timedelta(seconds=i*cadence)
+            if cur > end: break
+            out.append((str(ip), int(label_series.loc[cur])))
+    return out
+
+class ImageLabelDataset(Dataset):
+    def __init__(self, items, processor, img_size):
+        self.items = items; self.processor = processor; self.img_size = img_size
+    def __len__(self): return len(self.items)
+    def __getitem__(self, i):
+        path, y = self.items[i]
+        im = Image.open(path).convert("RGB")
+        enc = self.processor(images=im, return_tensors="pt", size={"shortest_edge": self.img_size})
+        return enc["pixel_values"].squeeze(0), torch.tensor(y, dtype=torch.long)
+
+def evaluate(model, loader, device):
+    model.eval(); ys, ps = [], []
+    with torch.no_grad():
+        for xb, yb in loader:
+            xb = xb.to(device); logits = model(xb).logits
+            prob = torch.softmax(logits, dim=1)[:,1].cpu().numpy()
+            ys.append(yb.numpy()); ps.append(prob)
+    y = np.concatenate(ys); p = np.concatenate(ps)
+    pr  = average_precision_score(y, p) if len(np.unique(y))>1 else float("nan")
+    roc = roc_auc_score(y, p)           if len(np.unique(y))>1 else float("nan")
+    f1  = f1_score(y, (p>=0.5).astype(int))
+    return pr, roc, f1
+
+# ----------------- main -----------------
+def main():
+    cfg = CONFIG
+    set_seed(cfg["SEED"])
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    ensure_dir(cfg["SAVE_DIR"])
+
+    # ---- sanity: paths ----
+    if pathlib.Path(cfg["VISUAL_ROOT"]).exists():
+        img_root = cfg["VISUAL_ROOT"]
+    elif pathlib.Path(cfg["ALT_VISUAL_ROOT"]).exists():
+        img_root = cfg["ALT_VISUAL_ROOT"]
+    else:
+        raise FileNotFoundError(
+            "No image root found.\nChecked:\n"
+            f" - {cfg['VISUAL_ROOT']}\n - {cfg['ALT_VISUAL_ROOT']}\n"
+            "Adjust CONFIG paths."
+        )
+
+    thi_csv = find_thi_csv(cfg["SENSOR_ROOT"])
+    print(f"[INFO] THI file: {thi_csv}")
+    thi_df = load_thi(thi_csv)
+    labels = build_label_series(thi_df, cfg["THI_THRESHOLD"], cfg["SMOOTH_MIN_CONSEC"])
+
+    img_paths = list_images(img_root)
+    if not img_paths:
+        raise RuntimeError(f"No images under {img_root}")
+    print(f"[INFO] Found {len(img_paths)} images. Aligning…")
+
+    pairs = align_images_to_labels(img_paths, labels)
+    if len(pairs) < 100:
+        raise RuntimeError(f"Matched only {len(pairs)} images→labels. Check filenames or switch root.")
+    print(f"[INFO] Matched {len(pairs)}")
+
+    # ---- split (time-ordered by path) ----
+    pairs = sorted(pairs, key=lambda x: x[0])
+    n = len(pairs); n_train = int(n*cfg["TRAIN_RATIO"]); n_val = (n - n_train)//2
+    train_items = pairs[:n_train]; val_items = pairs[n_train:n_train+n_val]; test_items = pairs[n_train+n_val:]
+
+    y_train = np.array([b for _,b in train_items])
+    pos, neg = int((y_train==1).sum()), int((y_train==0).sum())
+    w_pos = (neg/max(1,pos)) if pos>0 else 1.0
+    print(f"[INFO] Train={len(train_items)} (pos={pos}, neg={neg}, pos_weight={w_pos:.2f})  "
+          f"Val={len(val_items)}  Test={len(test_items)}")
+
+    processor = AutoImageProcessor.from_pretrained(cfg["MODEL_NAME"])
+    train_ds = ImageLabelDataset(train_items, processor, cfg["IMG_SIZE"])
+    val_ds   = ImageLabelDataset(val_items,   processor, cfg["IMG_SIZE"])
+    test_ds  = ImageLabelDataset(test_items,  processor, cfg["IMG_SIZE"])
+
+    train_loader = DataLoader(train_ds, batch_size=cfg["BATCH_SIZE"], shuffle=True,
+                              num_workers=cfg["NUM_WORKERS"], pin_memory=(device=="cuda"))
+    val_loader   = DataLoader(val_ds,   batch_size=cfg["BATCH_SIZE"], shuffle=False,
+                              num_workers=cfg["NUM_WORKERS"], pin_memory=(device=="cuda"))
+    test_loader  = DataLoader(test_ds,  batch_size=cfg["BATCH_SIZE"], shuffle=False,
+                              num_workers=cfg["NUM_WORKERS"], pin_memory=(device=="cuda"))
+
+    model = ViTForImageClassification.from_pretrained(cfg["MODEL_NAME"], num_labels=2).to(device)
+
+    if cfg["FREEZE_BACKBONE_EPOCHS"] > 0:
+        for n,p in model.named_parameters():
+            if not n.startswith("classifier"): p.requires_grad_(False)
+
+    optim = torch.optim.AdamW(model.parameters(), lr=cfg["LR"], weight_decay=cfg["WEIGHT_DECAY"])
+    steps_total = max(1, len(train_loader)) * cfg["EPOCHS"]
+    warmup = int(steps_total * cfg["WARMUP_RATIO"])
+    sched = get_cosine_schedule_with_warmup(optim, warmup, steps_total)
+    criterion = nn.CrossEntropyLoss(weight=torch.tensor([1.0, w_pos], dtype=torch.float32, device=device))
+    scaler = torch.cuda.amp.GradScaler(enabled=(device=="cuda"))
+
+    best_pr = -1.0
+    save_path = os.path.join(cfg["SAVE_DIR"], f"{cfg['PROJECT_NAME']}_best.pt")
+    ensure_dir(cfg["SAVE_DIR"])
+
+    for ep in range(cfg["EPOCHS"]):
+        model.train()
+        if cfg["FREEZE_BACKBONE_EPOCHS"]>0 and ep==cfg["FREEZE_BACKBONE_EPOCHS"]:
+            for p in model.parameters(): p.requires_grad_(True)
+
+        print(f"\n[TRAIN] Epoch {ep+1}/{cfg['EPOCHS']}")
+        run_loss = 0.0
+        for xb, yb in tqdm(train_loader, ncols=80):
+            xb, yb = xb.to(device), yb.to(device)
+            optim.zero_grad(set_to_none=True)
+            with torch.cuda.amp.autocast(enabled=(device=="cuda")):
+                out = model(xb); loss = criterion(out.logits, yb)
+            scaler.scale(loss).backward(); scaler.step(optim); scaler.update(); sched.step()
+            run_loss += float(loss)
+
+        pr, roc, f1 = evaluate(model, val_loader, device)
+        print(f"[VAL] PR-AUC={pr:.4f}  ROC-AUC={roc:.4f}  F1={f1:.4f}")
+        if pr > best_pr:
+            best_pr = pr
+            torch.save({"model": model.state_dict(), "config": cfg}, save_path)
+            print(f"[SAVE] New best (PR-AUC {best_pr:.4f}) -> {save_path}")
+
+    ckpt = torch.load(save_path, map_location=device)
+    model.load_state_dict(ckpt["model"])
+    pr, roc, f1 = evaluate(model, test_loader, device)
+    print(f"\n[TEST] PR-AUC={pr:.4f}  ROC-AUC={roc:.4f}  F1={f1:.4f}")
+    print
